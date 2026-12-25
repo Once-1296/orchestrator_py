@@ -32,8 +32,7 @@ def test_all_null_column_and_nullable_place(tmp_path):
     feats = [feature("a", 1.0, 10, place=None), feature("b", None, 11)]
     outs, _ = encode_chunk(write_chunk(tmp_path, "1-a.jsonl", 1, feats), tmp_path / "seg", 0)
     seg = Segment(outs[0])
-    assert seg.columns["properties.alert"].dtype is DType.STR  # all-null: STR with every bit clear
-    assert seg.validity("properties.alert").tolist() == [False, False]
+    assert "properties.alert" not in seg.columns and "_extra" not in seg.columns  # all-null: spilled to nothing
     assert seg.validity("properties.mag").tolist() == [True, False]
     df = seg.to_pandas()
     assert pd.isna(df["properties.place"][0]) and df["properties.place"][1] == "X"

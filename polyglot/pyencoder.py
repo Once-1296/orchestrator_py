@@ -18,6 +18,12 @@ Flattening rules (C++ should match these):
     Jetstream time_us, used for dedupe) and ``_fetched_at`` (TS_NS, the time column).
   * Column dtype is inferred per segment: all-bool → BOOL, all-int → I64,
     numeric → F64, strings → DICT if ≤ 50% distinct else STR, mixed → STR.
+  * Sparse spill: a column non-null in < 1/20 of a segment's rows (except the
+    three standard ones) isn't stored. Instead each row's non-null sparse values
+    go into one ``_extra`` STR column as a JSON object, in column order, spelled
+    like ``json.dumps(..., separators=(",", ":"), ensure_ascii=False)``. Rows
+    with none are null, and ``_extra`` is omitted if every row is null. A payload
+    with its own top-level ``_extra`` field disables the spill for that segment.
 """
 
 from __future__ import annotations
@@ -40,6 +46,8 @@ BATCH_ROWS = 50_000
 
 MAX_NAME = 40
 SMALL_TUPLE = 4
+SPILL_RATIO = 20  # spill columns present in < 1/SPILL_RATIO of a segment's rows
+STANDARD = ("_src", "_key", "_fetched_at")
 
 
 def fnv1a32(b: bytes) -> int:
@@ -105,8 +113,13 @@ def to_columns(rows: list[dict]) -> dict[str, tuple[DType, list]]:
     for r in rows:
         keys.update(dict.fromkeys(r))
     cols: dict[str, tuple[DType, list]] = {}
+    can_spill = "_extra" not in keys
+    spill: list[str] = []
     for k in keys:
         vals = [r.get(k) for r in rows]
+        if can_spill and k not in STANDARD and sum(v is not None for v in vals) * SPILL_RATIO < len(rows):
+            spill.append(k)
+            continue
         if k == "_fetched_at":
             cols[k] = (DType.TS_NS, vals)
             continue
@@ -114,6 +127,12 @@ def to_columns(rows: list[dict]) -> dict[str, tuple[DType, list]]:
         if dt is DType.STR:
             vals = [v if v is None or isinstance(v, str) else json.dumps(v) for v in vals]
         cols[k] = (dt, vals)
+    extra = []
+    for r in rows:
+        obj = {k: r[k] for k in spill if r.get(k) is not None}
+        extra.append(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) if obj else None)
+    if any(e is not None for e in extra):
+        cols["_extra"] = (DType.STR, extra)
     return cols
 
 

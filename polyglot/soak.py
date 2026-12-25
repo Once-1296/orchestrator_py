@@ -104,6 +104,11 @@ def record(cfg: PipelineConfig, duration_s: float, every_s: float, out: Path) ->
 # ---- report -----------------------------------------------------------------------
 
 WARMUP_S = 15 * 60  # excluded from RSS slopes (capped at half the run)
+# A stream more than this far behind upstream is replaying a backlog (e.g. Jetstream
+# resuming from a stale cursor). Freshness can't see that, because it's measured from
+# receipt, so those samples are excluded from freshness stats and RSS slopes.
+CATCHUP_LAG_S = 120
+STREAMS = ("jetstream", "wikimedia")
 
 def _pct(xs: list[float], q: float) -> float | None:
     xs = sorted(x for x in xs if x is not None)
@@ -129,7 +134,22 @@ def report(path: Path) -> dict:
     ts = [s["t"] for s in samples]
     hours = (ts[-1] - ts[0]) / 3600
     rep: dict = {"file": str(path), "hours": round(hours, 2), "samples": len(samples), "procs": {}, "sources": {},
-                 "verdicts": []}
+                 "verdicts": [], "notes": []}
+
+    def lag_of(s: dict, name: str) -> float | None:
+        return (s["sources"].get(name) or {}).get("upstream_lag_s")
+
+    def catching_up(s: dict, names=STREAMS) -> bool:
+        return any((lag_of(s, n) or 0) > CATCHUP_LAG_S for n in names)
+
+    # The live phase starts after the last sample in which any stream was catching up.
+    live_from = next((len(samples) - i for i, s in enumerate(reversed(samples)) if catching_up(s)), 0)
+    warm = next(i for i, t in enumerate(ts) if t >= ts[0] + min(WARMUP_S, (ts[-1] - ts[0]) / 2))
+    slope_from = max(warm, live_from)
+    if live_from and ts[-1] - ts[min(slope_from, len(ts) - 1)] < WARMUP_S:
+        slope_from = warm  # too little live time left; fall back and say so
+        rep["notes"].append("live phase < 15 min: RSS slopes include catch-up samples")
+    rep["live_from_t"] = ts[live_from] if live_from < len(ts) else None
 
     for name in samples[-1]["procs"]:
         rss = [s["procs"].get(name, {}).get("rss_mb") for s in samples]
@@ -143,11 +163,10 @@ def report(path: Path) -> dict:
         else:  # samples recorded before cpu_s existed
             cpu = [s["procs"].get(name, {}).get("cpu_pct") for s in samples]
         restarts = [s["procs"].get(name, {}).get("restarts") or 0 for s in samples]
-        # Skip a fixed warm-up for the slope: the encoder's pools grow for ~9 min, so
-        # skipping a fraction of the samples lets warm-up dominate short runs.
-        warm = next(i for i, t in enumerate(ts) if t >= ts[0] + min(WARMUP_S, (ts[-1] - ts[0]) / 2))
+        # The slope skips a fixed warm-up (the encoder's pools grow for ~9 min) and any
+        # catch-up phase, whose 8 MB size-capped chunks inflate RSS temporarily.
         p = {"rss_start_mb": rss[0], "rss_end_mb": rss[-1], "rss_max_mb": max((r for r in rss if r), default=None),
-             "rss_slope_mb_per_h": _round(_slope_per_h(ts[warm:], rss[warm:])),
+             "rss_slope_mb_per_h": _round(_slope_per_h(ts[slope_from:], rss[slope_from:])),
              "cpu_p50": _pct(cpu, .5), "cpu_p95": _pct(cpu, .95), "restarts": restarts[-1] - restarts[0]}
         rep["procs"][name] = p
         if p["rss_slope_mb_per_h"] is not None and p["rss_slope_mb_per_h"] > 50:
@@ -157,7 +176,9 @@ def report(path: Path) -> dict:
 
     names = sorted({n for s in samples for n in s["sources"]} | {n for s in samples for n in s["freshness_s"]})
     for name in names:
-        fresh = [s["freshness_s"].get(name) for s in samples]
+        stream = name in STREAMS
+        caught = [stream and catching_up(s, (name,)) for s in samples]
+        fresh = [s["freshness_s"].get(name) for s, c in zip(samples, caught) if not c]
         backlog = [(s["backlog"].get(name) or {}).get("chunks") for s in samples]
         rate = [(s["sources"].get(name) or {}).get("records_per_s") for s in samples]
         lag = [(s["sources"].get(name) or {}).get("upstream_lag_s") for s in samples]
@@ -167,9 +188,17 @@ def report(path: Path) -> dict:
              "freshness_max_s": _pct(fresh, 1), "backlog_max": _pct(backlog, 1),
              "backlog_slope_per_h": _round(_slope_per_h(ts, backlog)),
              "records_per_s_p50": _pct(rate, .5), "upstream_lag_p50_s": _pct(lag, .5),
-             "upstream_lag_p95_s": _pct(lag, .95), "reconnects": rec[-1] - rec[0], "failed": fail[-1] - fail[0]}
+             "upstream_lag_p95_s": _pct(lag, .95), "reconnects": rec[-1] - rec[0], "failed": fail[-1] - fail[0],
+             "catchup_samples": sum(caught)}
         rep["sources"][name] = r
-        stream = name in ("jetstream", "wikimedia")
+        if any(caught):
+            idx = [i for i, c in enumerate(caught) if c]
+            r["catchup_s"] = round(ts[idx[-1]] - ts[idx[0]])
+            r["catchup_max_lag_s"] = _pct([lag[i] for i in idx], 1)
+            r["catchup_reconnects"] = rec[idx[-1]] - rec[idx[0]]
+            rep["notes"].append(
+                f"{name}: catching up for {r['catchup_s'] / 60:.0f} min from {r['catchup_max_lag_s'] / 3600:.1f} h behind "
+                f"({r['catchup_reconnects']} reconnects); {r['catchup_samples']} samples excluded from freshness")
         if stream and (r["freshness_p95_s"] or 0) > 30:
             rep["verdicts"].append(f"{name}: p95 freshness {r['freshness_p95_s']}s (target ≤ 30s)")
         if (r["backlog_slope_per_h"] or 0) > 1:
@@ -219,6 +248,10 @@ def print_report(rep: dict) -> None:
     d = rep["disk"]
     print(f"disk: data {d['data_gb_start']}→{d['data_gb_end']} GB (max {d['data_gb_max']}), free min {d['free_gb_min']} GB, "
           f"guard paused in {d['guard_paused_samples']} samples · net p50 {rep['network']['mb_s_p50']} MB/s")
+    if rep.get("notes"):
+        print("\nnotes:")
+        for n in rep["notes"]:
+            print(f"  - {n}")
     print("\nverdicts:")
     for v in rep["verdicts"]:
         print(f"  - {v}")

@@ -59,6 +59,17 @@ with st.sidebar:
 
 # ---- status (refreshes on its own) --------------------------------------------------
 
+def encoded_rows_per_s(ds: Dataset, window_s: float = 60.0) -> dict[str, float]:
+    """Rows/s per source over segments published (created_ns) in the last window_s."""
+    since = time.time_ns() - int(window_s * 1e9)
+    out: dict[str, float] = {}
+    for seg in ds.segments():
+        if seg.created_ns >= since:
+            src = seg.path.parent.name
+            out[src] = out.get(src, 0.0) + seg.row_count / window_s
+    return out
+
+
 STATE_ICON = {"running": "🟢", "backoff": "🟡", "pending": "⚪", "exited": "⚪", "stopped": "⚪", "failed": "🔴"}
 
 
@@ -93,13 +104,17 @@ def status_panel() -> None:
     if age > 3 * cfg.status_interval_s:
         st.warning(f"status is {age:.0f}s old: is the supervisor still running?")
 
-    # Per-source live view.
+    # Per-source live view. rows/s comes from published segments: the fetcher's
+    # records_per_s counts stream records only at 5 s chunk commits, so it's lumpy.
     srcs = fm.get("sources") or {}
     if srcs:
+        ds.refresh()
+        enc_rate = encoded_rows_per_s(ds, 60)
         rows = [
             {
                 "source": name,
-                "records/s": m.get("records_per_s"),
+                "rows/s (1 min)": round(enc_rate.get(name, 0.0), 1),
+                "fetched rec/s": m.get("records_per_s"),
                 "MB/s": m.get("body_mb_s"),
                 "upstream lag s": m.get("upstream_lag_s"),
                 "since staged s": m.get("since_staged_s"),

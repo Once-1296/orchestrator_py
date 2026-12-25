@@ -10,6 +10,7 @@ Numeric columns come back as read-only ``numpy`` views straight onto the
 
 from __future__ import annotations
 
+import json
 import mmap
 import os
 import time
@@ -127,9 +128,14 @@ class DictColumn:
     def __getitem__(self, i: int) -> str:
         return self.dictionary[self.codes[i]]
 
-    def to_categorical(self) -> pd.Categorical:
-        # Categories must be unique; a well-formed pool already is.
-        return pd.Categorical.from_codes(self.codes.astype(np.int32), categories=self.dictionary)
+    def to_categorical(self, valid: np.ndarray | None = None) -> pd.Categorical:
+        # Categories must be unique; a well-formed pool already is. Codes under a null
+        # are unspecified (the encoder writes 0, even with an empty pool), so nulls
+        # become -1 before pandas range-checks them.
+        codes = self.codes.astype(np.int32)
+        if valid is not None:
+            codes[~valid] = -1
+        return pd.Categorical.from_codes(codes, categories=self.dictionary)
 
 
 Column = np.ndarray | StrColumn | DictColumn
@@ -234,14 +240,25 @@ class Segment:
         return np.unpackbits(bits, bitorder="little")[: self.row_count].astype(bool)
 
     def to_pandas(self, columns: Sequence[str] | None = None) -> pd.DataFrame:
+        """All stored columns, or just ``columns``. A requested column the encoder
+        spilled into ``_extra`` (sparse in this segment) is rebuilt from it, as objects."""
         names = list(columns) if columns is not None else list(self.columns)
         out: dict[str, object] = {}
+        spilled = [n for n in names if n not in self.columns] if "_extra" in self.columns else []
+        extra = self._extra_rows() if spilled else []
         for name in names:
-            if name not in self.columns:
-                continue
-            info, col, valid = self.columns[name], self.column(name), self.validity(name)
-            out[name] = _to_series_values(info.dtype, col, valid)
+            if name in self.columns:
+                info, col, valid = self.columns[name], self.column(name), self.validity(name)
+                out[name] = _to_series_values(info.dtype, col, valid)
+            elif name in spilled:
+                vals = [None if e is None else e.get(name) for e in extra]
+                if any(v is not None for v in vals):
+                    out[name] = pd.Series(vals, dtype=object)
         return pd.DataFrame(out, copy=False)
+
+    def _extra_rows(self) -> list[dict | None]:
+        col, valid = self.column("_extra"), self.validity("_extra")
+        return [json.loads(col[i]) if valid is None or valid[i] else None for i in range(self.row_count)]
 
     # -- lifecycle --
 
@@ -274,11 +291,7 @@ def _read_pool(buf: memoryview, off: int, ln: int) -> list[str]:
 
 def _to_series_values(dtype: DType, col: Column, valid: np.ndarray | None):
     if isinstance(col, DictColumn):
-        cat = col.to_categorical()
-        if valid is not None:
-            cat = cat.copy()
-            cat[~valid] = np.nan
-        return cat
+        return col.to_categorical(valid)
     if isinstance(col, StrColumn):
         arr = col.to_numpy()
         if valid is not None:

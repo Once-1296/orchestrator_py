@@ -141,3 +141,17 @@ def test_gzip_chunks_batching_and_retention(tmp_path):
     freed = enforce_retention(tmp_path / "segments", "js", sizes[-1] + 1)
     assert freed == sizes[0] + sizes[1]
     assert [p.exists() for p in outs] == [False, False, True]  # oldest deleted first
+
+
+def test_all_null_dict_column_with_empty_pool():
+    # The C++ encoder writes code 0 under nulls, even when no value was ever seen (empty pool):
+    # live GH Archive segments have all-null payload.ref this way.
+    import numpy as np
+
+    from polyglot.binfile import DictColumn
+
+    cat = DictColumn(np.zeros(3, "<u4"), []).to_categorical(np.zeros(3, bool))
+    assert len(cat) == 3 and cat.isna().all()
+    mixed = DictColumn(np.array([1, 0, 0], "<u4"), ["x", "y"]).to_categorical(np.array([True, False, True]))
+    assert mixed.isna().tolist() == [False, True, False]
+    assert [mixed[0], mixed[2]] == ["y", "x"]

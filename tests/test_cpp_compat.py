@@ -1,10 +1,12 @@
 """The C++ encoder must be a drop-in for pyencoder: same CLI, same segments.
 
 Skipped unless json_encoder_cpp/build/release/json_encoder_cli exists (`make cpp`).
+POLYGLOT_CPP_CLI overrides the binary (to test a build without replacing release).
 """
 
 import gzip
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +19,7 @@ from polyglot import pyencoder
 from polyglot.binfile import Dataset, DType, Encoding, Segment
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "json_encoder_cpp" / "build" / "release" / "json_encoder_cli"
+CLI = Path(os.environ.get("POLYGLOT_CPP_CLI", ROOT / "json_encoder_cpp" / "build" / "release" / "json_encoder_cli"))
 pytestmark = pytest.mark.skipif(not CLI.exists(), reason="C++ encoder not built")
 
 
@@ -44,10 +46,14 @@ def stage(root: Path) -> None:
     js = root / "jetstream" / "0000000000000000002-live.jsonl"
     js.parent.mkdir(parents=True)
     lines = []
-    for i in range(6):
+    for i in range(30):  # ≥ 21 rows, so a field in one row is < 5%: spilled to _extra
         ev = {"did": f"did:plc:{i}", "time_us": 1_700_000_000_000_000 + i, "kind": "commit",
               "commit": {"rev": f"r{i}", "operation": "create", "collection": "app.bsky.feed.like",
                          "record": {"$type": "app.bsky.feed.like", "createdAt": "2025-06-04T00:00:00Z"}}}
+        if i == 11:  # sparse values whose JSON spelling must match json.dumps byte for byte
+            ev["commit"]["record"]["reply"] = {
+                "text": 'q"uote \\ back\nnl\r\tcr\b\f\x01ctl é ✓ \u2028', "one": 1.0, "tiny": 1e-7,
+                "huge": 2.5e16, "big": 2**63 + 5, "neg": -3, "no": False, "mix": [1, "a"], "pt": [1, 2]}
         if i == 3:
             ev = {"did": "did:plc:3", "time_us": 1_700_000_000_000_003, "kind": "identity",
                   "identity": {"handle": "x.bsky.social", "seq": 9}}
@@ -101,6 +107,14 @@ def test_generic_profile_matches_pyencoder(tmp_path):
             a = [normalize(v) for v in dp[col].tolist()]
             b = [normalize(v) for v in dc[col].tolist()]
             assert a == b, f"{src}.{col}: {a} != {b}"
+
+    # Jetstream's rare fields were spilled, identically, and come back on request.
+    js = cpp["jetstream"][0]
+    assert "_extra" in js.columns and "identity.handle" not in js.columns
+    assert js.columns["_extra"].encoding is Encoding.ZSTD and py["jetstream"][0].columns["_extra"].encoding is Encoding.RAW
+    df = js.to_pandas(["did", "identity.handle", "commit.record.reply.big", "commit.record.reply.pt.1"])
+    assert df["identity.handle"].tolist()[3] == "x.bsky.social" and df["identity.handle"].isna().sum() == 29
+    assert df["commit.record.reply.big"][11] == 2**63 + 5 and df["commit.record.reply.pt.1"][11] == 2
 
 
 def test_auto_profile_hybrid_gharchive(tmp_path):

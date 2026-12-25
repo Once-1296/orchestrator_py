@@ -155,3 +155,19 @@ def test_all_null_dict_column_with_empty_pool():
     mixed = DictColumn(np.array([1, 0, 0], "<u4"), ["x", "y"]).to_categorical(np.array([True, False, True]))
     assert mixed.isna().tolist() == [False, True, False]
     assert [mixed[0], mixed[2]] == ["y", "x"]
+
+
+def test_blob_cache_is_lru_and_byte_bounded():
+    from polyglot.binfile import _BlobCache
+
+    c = _BlobCache(100)
+    blob = lambda n: memoryview(bytes(n))  # noqa: E731
+    c.put((1, "a"), blob(40))
+    c.put((1, "b"), blob(40))
+    assert c.get((1, "a")) is not None  # touch a: b is now least recent
+    c.put((2, "a"), blob(40))           # 120 > 100: evicts b
+    assert c.get((1, "b")) is None and c.get((1, "a")) is not None and c.bytes == 80
+    c.put((3, "x"), blob(500))          # bigger than the cache: not kept
+    assert c.get((3, "x")) is None and c.bytes == 80
+    c.drop(1)                           # a segment closed
+    assert c.get((1, "a")) is None and c.bytes == 40

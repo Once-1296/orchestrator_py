@@ -10,10 +10,12 @@ Numeric columns come back as read-only ``numpy`` views straight onto the
 
 from __future__ import annotations
 
+import itertools
 import json
 import mmap
 import os
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -151,12 +153,47 @@ class ColumnInfo:
     valid: tuple[int, int]
 
 
+class _BlobCache:
+    """Decompressed zstd STR blobs, LRU-bounded by bytes and shared by all segments.
+
+    The decompressed blob is the one copy a zstd column can't avoid. Keeping it per
+    segment forever made a long-lived Dataset (the dashboard's) grow to an uncompressed
+    copy of every segment it had ever read.
+    """
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes, self.bytes = max_bytes, 0
+        self._d: OrderedDict[tuple[int, str], memoryview] = OrderedDict()
+
+    def get(self, key: tuple[int, str]) -> memoryview | None:
+        blob = self._d.get(key)
+        if blob is not None:
+            self._d.move_to_end(key)
+        return blob
+
+    def put(self, key: tuple[int, str], blob: memoryview) -> None:
+        if blob.nbytes > self.max_bytes:
+            return  # larger than the whole cache: hand it out, but don't keep it
+        self._d[key] = blob
+        self.bytes += blob.nbytes
+        while self.bytes > self.max_bytes:
+            self.bytes -= self._d.popitem(last=False)[1].nbytes
+
+    def drop(self, token: int) -> None:
+        for key in [k for k in self._d if k[0] == token]:
+            self.bytes -= self._d.pop(key).nbytes
+
+
+BLOB_CACHE = _BlobCache(256 << 20)
+_TOKENS = itertools.count()
+
+
 class Segment:
     """A read-only mmap view of one segment file."""
 
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
-        self._decoded: dict[str, memoryview] = {}
+        self._token = next(_TOKENS)  # cache key: unlike id(), never reused
         with open(self.path, "rb") as f:
             self._size = os.fstat(f.fileno()).st_size
             if self._size < HEADER_DT.itemsize:
@@ -209,15 +246,14 @@ class Segment:
         off, _ = info.data
         if info.encoding is Encoding.ZSTD and info.dtype is DType.STR:
             # zstd covers only the STR byte blob; offsets/validity stay raw (FORMAT.md §2).
-            # Decompressed once per segment and cached, since that's the one copy we can't avoid.
-            blob = self._decoded.get(name)
+            blob = BLOB_CACHE.get((self._token, name))
             if blob is None:
                 if zstandard is None:
                     raise NotImplementedError("zstd column needs `pip install zstandard`")
                 a_off, a_len = info.aux
                 blob = memoryview(zstandard.ZstdDecompressor().decompress(
                     self._buf[a_off : a_off + a_len], max_output_size=1 << 33))
-                self._decoded[name] = blob
+                BLOB_CACHE.put((self._token, name), blob)
             return StrColumn(np.frombuffer(self._buf, "<u4", count=n + 1, offset=off), blob)
         if info.encoding is not Encoding.RAW:
             raise NotImplementedError(f"column {name!r}: {info.encoding.name} on {info.dtype.name} not supported")
@@ -263,6 +299,7 @@ class Segment:
     # -- lifecycle --
 
     def close(self) -> None:
+        BLOB_CACHE.drop(self._token)
         try:
             self._buf.release()
             self._mm.close()

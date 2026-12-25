@@ -148,6 +148,10 @@ with tab_pipeline:
 # ---- data -------------------------------------------------------------------------
 
 WINDOWS = {"15 min": 900, "1 h": 3600, "6 h": 6 * 3600, "24 h": 86400}
+# Most rows the data panel turns into pandas at once (newest first). Materializing a
+# whole window does not scale: 2 GB of Jetstream segments took the process past 27 GB
+# RSS and the kernel OOM-killed it. The window metrics still come from segment headers.
+PREVIEW_ROWS = 50_000
 
 
 def guess(cols: list[str], *needles: str) -> str | None:
@@ -172,8 +176,19 @@ def data_panel() -> None:
     k2.metric("Rows (raw)", f"{sum(s.row_count for s in segs):,}")
     k3.metric("On disk", f"{sum(s._size for s in segs) / 1e6:.2f} MB")
     t0 = time.perf_counter()
-    df = ds.to_pandas(source, since_ns=since)
-    k4.metric("mmap → pandas", f"{(time.perf_counter() - t0) * 1e3:.1f} ms")
+    budget, newest, n = max(int(max_rows), PREVIEW_ROWS), [], 0
+    for seg in reversed(segs):  # segments sort by first timestamp: newest last
+        newest.append(seg)
+        n += seg.row_count
+        if n >= budget:
+            break
+    frames = [f for f in (seg.to_pandas() for seg in reversed(newest)) if len(f)]
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    k4.metric("mmap → pandas", f"{(time.perf_counter() - t0) * 1e3:.1f} ms",
+              help=f"Newest {len(newest)} of {len(segs)} segments loaded (≤ ~{budget:,} rows).")
+    if len(newest) < len(segs):
+        st.caption(f"Showing the newest {n:,} of {sum(s.row_count for s in segs):,} rows in this window "
+                   f"({len(newest)} of {len(segs)} segments). Narrow the time window to see older rows.")
     if df.empty:
         st.info("No rows in this window.")
         return

@@ -192,13 +192,23 @@ def report(path: Path) -> dict:
              "catchup_samples": sum(caught)}
         rep["sources"][name] = r
         if any(caught):
-            idx = [i for i, c in enumerate(caught) if c]
-            r["catchup_s"] = round(ts[idx[-1]] - ts[idx[0]])
-            r["catchup_max_lag_s"] = _pct([lag[i] for i in idx], 1)
-            r["catchup_reconnects"] = rec[idx[-1]] - rec[idx[0]]
-            rep["notes"].append(
-                f"{name}: catching up for {r['catchup_s'] / 60:.0f} min from {r['catchup_max_lag_s'] / 3600:.1f} h behind "
-                f"({r['catchup_reconnects']} reconnects); {r['catchup_samples']} samples excluded from freshness")
+            # Contiguous runs of catch-up samples: a resume at start-up, and any later outage
+            # that left the stream > CATCHUP_LAG_S behind, are separate episodes.
+            runs: list[tuple[int, int]] = []
+            for i, c in enumerate(caught):
+                if c and runs and runs[-1][1] == i - 1:
+                    runs[-1] = (runs[-1][0], i)
+                elif c:
+                    runs.append((i, i))
+            step = (ts[-1] - ts[0]) / max(1, len(ts) - 1)
+            r["catchup_episodes"] = [
+                {"start_t": ts[a], "s": round(ts[b] - ts[a] + step), "max_lag_s": _pct(lag[a:b + 1], 1),
+                 "reconnects": rec[b] - rec[a]} for a, b in runs]
+            for e in r["catchup_episodes"]:
+                when = time.strftime("%H:%M", time.localtime(e["start_t"]))
+                rep["notes"].append(f"{name}: catching up at {when} for ~{max(1, round(e['s'] / 60))} min, "
+                                    f"up to {_fmt_lag(e['max_lag_s'])} behind ({e['reconnects']} reconnects)")
+            rep["notes"].append(f"{name}: {r['catchup_samples']} catch-up samples excluded from freshness")
         if stream and (r["freshness_p95_s"] or 0) > 30:
             rep["verdicts"].append(f"{name}: p95 freshness {r['freshness_p95_s']}s (target ≤ 30s)")
         if (r["backlog_slope_per_h"] or 0) > 1:
@@ -225,6 +235,10 @@ def report(path: Path) -> dict:
     if not rep["verdicts"]:
         rep["verdicts"].append("PASS: no leaks, restarts, growing backlog, or stale streams")
     return rep
+
+
+def _fmt_lag(s: float) -> str:
+    return f"{s / 3600:.1f} h" if s >= 3600 else f"{s / 60:.0f} min" if s >= 120 else f"{s:.0f} s"
 
 
 def _round(x: float | None) -> float | None:

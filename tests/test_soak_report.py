@@ -31,7 +31,17 @@ def test_catchup_excluded_from_freshness_and_slope(tmp_path):
     assert js["catchup_samples"] == 119  # the last catch-up sample is already within CATCHUP_LAG_S
     assert abs(rep["procs"]["encoder"]["rss_slope_mb_per_h"]) < 5  # vs ~+240 MB/h with catch-up included
     assert rep["verdicts"] == ["PASS: no leaks, restarts, growing backlog, or stale streams"]
+    assert len(rep["sources"]["jetstream"]["catchup_episodes"]) == 1
     assert any("catching up" in n for n in rep["notes"])
+
+
+def test_separate_catchup_episodes_are_not_merged(tmp_path):
+    # A resume at start-up, live for 4 h, then a brief outage that leaves the stream 3 min behind.
+    samples = [_sample(i * 30, 3000.0 if i < 6 else 1.0, 4.0, 400) for i in range(480)]
+    samples += [_sample(480 * 30 + i * 30, 180.0, 180.0, 400) for i in range(2)]
+    samples += [_sample(482 * 30 + i * 30, 1.0, 4.0, 400) for i in range(60)]
+    eps = soak.report(_write(tmp_path, samples))["sources"]["jetstream"]["catchup_episodes"]
+    assert [round(e["s"] / 60) for e in eps] == [3, 1]  # not one 4-hour "catch-up"
 
 
 def test_live_run_unchanged_and_real_growth_still_flagged(tmp_path):

@@ -103,6 +103,8 @@ def record(cfg: PipelineConfig, duration_s: float, every_s: float, out: Path) ->
 
 # ---- report -----------------------------------------------------------------------
 
+WARMUP_S = 15 * 60  # excluded from RSS slopes (capped at half the run)
+
 def _pct(xs: list[float], q: float) -> float | None:
     xs = sorted(x for x in xs if x is not None)
     if not xs:
@@ -141,8 +143,9 @@ def report(path: Path) -> dict:
         else:  # samples recorded before cpu_s existed
             cpu = [s["procs"].get(name, {}).get("cpu_pct") for s in samples]
         restarts = [s["procs"].get(name, {}).get("restarts") or 0 for s in samples]
-        # Skip the first 10% for the slope: caches and pools are still warming up.
-        warm = max(1, len(samples) // 10)
+        # Skip a fixed warm-up for the slope: the encoder's pools grow for ~9 min, so
+        # skipping a fraction of the samples lets warm-up dominate short runs.
+        warm = next(i for i, t in enumerate(ts) if t >= ts[0] + min(WARMUP_S, (ts[-1] - ts[0]) / 2))
         p = {"rss_start_mb": rss[0], "rss_end_mb": rss[-1], "rss_max_mb": max((r for r in rss if r), default=None),
              "rss_slope_mb_per_h": _round(_slope_per_h(ts[warm:], rss[warm:])),
              "cpu_p50": _pct(cpu, .5), "cpu_p95": _pct(cpu, .95), "restarts": restarts[-1] - restarts[0]}
